@@ -69,6 +69,9 @@ if err := h.RunPGMigrations(ctx); err != nil {
 | `MigrationTableName` | History table name; may be schema-qualified |
 | `MigrationFilesDirectoryPath` | Directory containing `.sql` files |
 | `Verbose` | Log each migration filename and SQL body |
+| `DryRun` | Preview pending filenames and SQL without applying migrations (default: `false`) |
+
+Set `DryRun: true` to preview migrations even when `Verbose` is off. Heimdall connects to PostgreSQL to read the current history. If the history table is missing, all files are pending. A preview checks the file order and logs the SQL without taking the migration lock, creating or updating the history table, or executing the migration SQL.
 
 ### Migration file rules
 

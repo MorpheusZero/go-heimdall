@@ -53,6 +53,9 @@ type HeimdallConfig struct {
 
 	// Verbose logs each migration filename and its SQL before execution.
 	Verbose bool
+
+	// DryRun logs pending filenames and SQL without applying migrations or changing history.
+	DryRun bool
 }
 
 // Heimdall runs migrations against a single PostgreSQL connection.
@@ -62,6 +65,7 @@ type Heimdall struct {
 	migrationFilesDirectory string
 	db                      *pgx.Conn
 	verbose                 bool
+	dryRun                  bool
 }
 
 type migrationFile struct {
@@ -96,6 +100,7 @@ func NewHeimdall(ctx context.Context, config HeimdallConfig) (*Heimdall, error) 
 		migrationTable:          tableIdent,
 		migrationFilesDirectory: config.MigrationFilesDirectoryPath,
 		verbose:                 config.Verbose,
+		dryRun:                  config.DryRun,
 	}, nil
 }
 
@@ -107,20 +112,22 @@ func (h *Heimdall) Close(ctx context.Context) error {
 	return nil
 }
 
-// RunPGMigrations acquires a migration lock, ensures the history table exists,
-// compares disk files to applied migrations, and runs any pending files.
+// RunPGMigrations applies pending files under a migration lock.
+// A dry run reads the current history without taking the migration lock or changing the database.
 func (h *Heimdall) RunPGMigrations(ctx context.Context) error {
-	if err := acquireMigrationLock(ctx, h.db, h.migrationTable); err != nil {
-		return fmt.Errorf("failed to acquire migration lock: %w", err)
-	}
-	defer func() {
-		if err := releaseMigrationLock(ctx, h.db, h.migrationTable); err != nil {
-			log.Printf("heimdall: failed to release migration lock: %v", err)
+	if !h.dryRun {
+		if err := acquireMigrationLock(ctx, h.db, h.migrationTable); err != nil {
+			return fmt.Errorf("failed to acquire migration lock: %w", err)
 		}
-	}()
+		defer func() {
+			if err := releaseMigrationLock(ctx, h.db, h.migrationTable); err != nil {
+				log.Printf("heimdall: failed to release migration lock: %v", err)
+			}
+		}()
 
-	if err := initializePGMigrationHistoryTable(ctx, h.db, h.migrationTable); err != nil {
-		return fmt.Errorf("failed to initialize migration history table: %w", err)
+		if err := initializePGMigrationHistoryTable(ctx, h.db, h.migrationTable); err != nil {
+			return fmt.Errorf("failed to initialize migration history table: %w", err)
+		}
 	}
 
 	diskFilenames, err := listMigrationFilenames(h.migrationFilesDirectory)
@@ -128,7 +135,7 @@ func (h *Heimdall) RunPGMigrations(ctx context.Context) error {
 		return fmt.Errorf("failed to list migration files: %w", err)
 	}
 
-	appliedFilenames, err := getPGMigrationsInDB(ctx, h.db, h.migrationTable)
+	appliedFilenames, err := getPGMigrationsInDB(ctx, h.db, h.migrationTable, h.dryRun)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve migration history from database: %w", err)
 	}
@@ -139,13 +146,15 @@ func (h *Heimdall) RunPGMigrations(ctx context.Context) error {
 
 	pendingFilenames := compareMigrationsToRun(diskFilenames, appliedFilenames)
 	if len(pendingFilenames) == 0 {
-		if h.verbose {
+		if h.verbose || h.dryRun {
 			log.Println("No new migrations to run")
 		}
 		return nil
 	}
 
-	if h.verbose {
+	if h.dryRun {
+		log.Printf("Dry run: %d pending migration(s)", len(pendingFilenames))
+	} else if h.verbose {
 		log.Printf("Running %d migration(s)", len(pendingFilenames))
 	}
 
@@ -154,7 +163,7 @@ func (h *Heimdall) RunPGMigrations(ctx context.Context) error {
 		return fmt.Errorf("failed to read migration files: %w", err)
 	}
 
-	if err := performPGMigrations(ctx, migrations, h.db, h.migrationTable, h.verbose); err != nil {
+	if err := performPGMigrations(ctx, migrations, h.db, h.migrationTable, h.verbose, h.dryRun); err != nil {
 		return fmt.Errorf("failed to perform PostgreSQL migrations: %w", err)
 	}
 
@@ -280,7 +289,16 @@ func readMigrationFiles(migrationsDir string, filenames []string) ([]migrationFi
 	return migrations, nil
 }
 
-func getPGMigrationsInDB(ctx context.Context, db *pgx.Conn, table pgx.Identifier) ([]string, error) {
+func getPGMigrationsInDB(ctx context.Context, db *pgx.Conn, table pgx.Identifier, dryRun bool) ([]string, error) {
+	if dryRun {
+		// On a fresh database there is no history to read or initialize.
+		var exists bool
+		err := db.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, table.Sanitize()).Scan(&exists)
+		if err != nil || !exists {
+			return nil, err
+		}
+	}
+
 	sql := fmt.Sprintf(`SELECT filename FROM %s ORDER BY created_at ASC`, table.Sanitize())
 	rows, err := db.Query(ctx, sql)
 	if err != nil {
@@ -344,11 +362,15 @@ func validateMigrationOrder(diskFilenames, appliedFilenames []string) error {
 	return nil
 }
 
-func performPGMigrations(ctx context.Context, migrations []migrationFile, db *pgx.Conn, table pgx.Identifier, verbose bool) error {
+func performPGMigrations(ctx context.Context, migrations []migrationFile, db *pgx.Conn, table pgx.Identifier, verbose, dryRun bool) error {
 	quotedTable := table.Sanitize()
 	insertSQL := fmt.Sprintf(`INSERT INTO %s (filename) VALUES ($1)`, quotedTable)
 
 	for _, migration := range migrations {
+		if dryRun {
+			log.Printf("Would apply migration: %s\n%s\n---", migration.Filename, migration.SQL)
+			continue
+		}
 		if verbose {
 			log.Printf("Executing migration: %s", migration.Filename)
 			log.Println(migration.SQL)

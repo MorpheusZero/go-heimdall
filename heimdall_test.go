@@ -2,8 +2,10 @@ package heimdall
 
 import (
 	"context"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	_ "github.com/joho/godotenv/autoload"
@@ -41,6 +43,61 @@ func TestHeimdallMigrations_Success(t *testing.T) {
 
 	if err := h.RunPGMigrations(ctx); err != nil {
 		t.Fatalf("RunPGMigrations() second run error = %v", err)
+	}
+}
+
+func TestPerformPGMigrations_DryRun(t *testing.T) {
+	var output strings.Builder
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&output)
+
+	files := []migrationFile{{Filename: "01.sql", SQL: "SELECT 1;"}, {Filename: "02.sql", SQL: "SELECT 2;"}}
+	if err := performPGMigrations(context.Background(), files, nil, nil, false, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if !strings.Contains(output.String(), file.Filename+"\n"+file.SQL) {
+			t.Fatalf("missing preview for %s in %q", file.Filename, output.String())
+		}
+	}
+}
+
+func TestHeimdallMigrations_DryRun(t *testing.T) {
+	ctx := context.Background()
+	h, err := NewHeimdall(ctx, HeimdallConfig{
+		ConnectionString:            testDBConnectionString(t),
+		MigrationTableName:          "pg_temp.DryRunHistory",
+		MigrationFilesDirectoryPath: "./testdata/migrations_success",
+		DryRun:                      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close(ctx)
+
+	var output strings.Builder
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&output)
+	if err := h.RunPGMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "20241001_test.sql") || !strings.Contains(output.String(), "20241005_test_again.sql") {
+		t.Fatalf("expected both migrations in %q", output.String())
+	}
+	// Creating the table would fail if the preview had already created it.
+	if _, err := h.db.Exec(ctx, `
+		CREATE TEMP TABLE "DryRunHistory" (filename text, created_at timestamptz);
+		INSERT INTO "DryRunHistory" (filename) VALUES ('20241001_test.sql');
+		SET default_transaction_read_only = on`); err != nil {
+		t.Fatal(err)
+	}
+
+	output.Reset()
+	if err := h.RunPGMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), "20241001_test.sql") || !strings.Contains(output.String(), "20241005_test_again.sql") {
+		t.Fatalf("expected only the pending migration in %q", output.String())
 	}
 }
 
